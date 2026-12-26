@@ -19,6 +19,17 @@ FILES = frozenset({
     "bench/gdn_chunk_bench.cpp", "bench/gfx906_qsa_query_swizzle_probe.cpp",
     "bench/qsa_prompt_attn_sm70_bench.cpp", "strata_control/update_keys.json",
 })
+QWEN4_FILES = frozenset({
+    "tools/bench_qwen4_long.py", "tests/test_pedal_qwen4_long.py",
+    "qwen4/pedal_lanes.hpp",
+    "docs/QWEN4-2026-12-26.md", "bench/qwen4_decode.cpp", "bench/qwen4_frequency.py", "bench/qwen4_memory.cpp",
+    "qwen4/CMakeLists.txt", "qwen4/adapt.cmake", "qwen4/engine.patch", "qwen4/pedal_qwen4.hpp",
+    "qwen4/pedal_xs.inl", "qwen4/pedal_cpu.inl", "tests/qwen4_xs.cpp", "tools/qwen4_quality.py",
+    "qwen4/transfer.patch", "qwen4/pedal_cuda.hpp", "qwen4/pedal_transfer.hpp", "qwen4/pedal_transfer.inl",
+    "qwen4/pedal_range.cuh", "qwen4/pedal_verify.cuh", "tests/qwen4_range.cu",
+    "tools/pedal_qwen4.py", "tools/bench_qwen4.py", "tests/qwen4_parity.cpp",
+    "tests/test_pedal_qwen4.py", "docs/QWEN4.md",
+})
 NATIVE = {".cpp", ".cu", ".hpp", ".cuh", ".h", ".inc", ".inl", ".in"}
 
 
@@ -26,7 +37,14 @@ def allowed(name):
     path = PurePosixPath(name)
     if path.is_absolute() or ".." in path.parts or "\\" in name or ":" in name or str(path) != name:
         return False
-    if name in FILES:
+    # These local artifacts can otherwise match broad source or web asset rules.
+    if any(part.lower() in {"private", "sessions", "screenshots", ".codex", ".agents", ".specify"}
+           or part.lower().endswith(".tokenizer") for part in path.parts):
+        return False
+    if ".local." in path.name.lower() or path.name.lower().endswith(
+            (".shared-settings.json", ".engine.json", ".results.json")):
+        return False
+    if name in FILES or name in QWEN4_FILES or name == "AGENTS.md":
         return True
     if name.startswith(("src/", "include/", "bench/micro/", "tests/")):
         return path.suffix in NATIVE or (
@@ -66,6 +84,8 @@ def archive(revision="HEAD"):
     missing = (FILES | {"include/strata/core/serve_stop_bound.hpp", "tests/core/serve_stop_bound_test.cpp",
                         "src/core/iq3_reuse.inl", "serve/server.py", "serve/web/vendor/katex/LICENSE",
                         "third_party/ggml/LICENSE", "licenses/Basalt-MIT.txt"}) - entries.keys()
+    if QWEN4_FILES.intersection(entries):
+        missing |= QWEN4_FILES - entries.keys()
     if missing:
         raise ValueError(f"Missing committed release inputs {sorted(missing)}")
     blobs = BytesIO(git("cat-file", "--batch", data=b"".join(oid + b"\n" for oid in entries.values())))

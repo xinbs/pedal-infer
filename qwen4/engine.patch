@@ -1,0 +1,414 @@
+--- a/src/kernels/cpu/pool.cpp
++++ b/src/kernels/cpu/pool.cpp
+@@ -1,5 +1,9 @@
+ // src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
+ #include "strata/kernels/cpu/pool.hpp"
++#include "pedal_qwen4.hpp"
++#include "strata/kernels/cpu/pool_quant.hpp"
++#include <immintrin.h>
++#include "pedal_lanes.hpp"
+ #include "strata/core/progress.hpp"
+ #include "strata/platform/aux_cpus.hpp"
+ #include "strata/kernels/cpu/expert_layout.hpp"
+@@ -1578,16 +1581,34 @@
+ }
+ 
+ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
++    if (per_worker_ && mode_ == 10) {
++        #include "pedal_cpu.inl"
++        return;
++    }
+     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
+         if (id < 0 || id >= n_) return;
+         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
+         if (mode_ == 9) prefetch_task(id);
+         else {
+             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
+-            const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
++            const int mask = pedal::qwen4::schedule(*nfmt_, n_);
++            const int r0 = pedal::qwen4::cut(per, id, n_, mask);
++            const int r1 = pedal::qwen4::cut(per, id + 1, n_, mask);
+             const int nb = (int) (mrows_ / per);
+-            if (r1 > r0)
+-                for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
++            if (r1 > r0) {
++                for (int e = 0; e < nb; ++e) {
++                    native_rows(e, r0, r1);
++                    // The release sequence publishes every worker's disjoint rows.
++                    // Exactly the last worker reads them all. Phase 6 still waits
++                    // for run_phase(5) to finish and park every worker.
++                    if (mode_ == 5 && (mask & 2) &&
++                        dep_[e].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++                        auto& sb = split_multi_[e];
++                        for (int t = 0; t < mjobs_[e].nt; ++t)
++                            native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
++                    }
++                }
++            }
+         }
+         done_.fetch_add(1, std::memory_order_release);
+         return;
+@@ -1784,7 +1805,7 @@
+ 
+ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
+     ensure_started();
+-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
++    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7 || mode == 10);
+     const int64_t dg_a = dg ? now_ns() : 0;
+     wait_parked("before a phase");
+     const int64_t dg_b = dg ? now_ns() : 0;
+@@ -1793,7 +1814,7 @@
+     per_worker_ = per_worker;
+     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
+     const uint32_t e = begin_batch(n_tasks);
+-    if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
++    if (host_works_ && (!per_worker || mode == 10)) drain(-1, host_scratch_, e);
+     wait_done(n_tasks);
+     const int64_t dg_c = dg ? now_ns() : 0;
+     wait_parked("after a phase");
+@@ -1890,6 +1911,37 @@
+         mjobs_ = jobs + b0;
+         nfmt_ = &f;
+         narithmetic_ = arithmetic;
++        const int path = pedal::qwen4::pipeline();
++        if (path && static_slices_ && !numa_n_ && n_ >= 2 && n_ <= 127 &&
++            pedal::qwen4::matches(f) && cpu_avx2_ok() && pq::flavour_avx2() &&
++            std::all_of(mjobs_, mjobs_ + nb, [](const auto& j) { return !j.fmt || pedal::qwen4::matches(*j.fmt); })) {
++            const int lanes = n_ + int(host_works_);
++            static const bool announced = [path, lanes] {
++                std::fprintf(stderr, "pedal-qwen4: CPU pipeline=%d lanes=%d pf=%d\n", path, lanes, pedal::qwen4::prefetch());
++                return true;
++            }();
++            (void) announced;
++            const int four = pedal::qwen4::four(n_, host_works_);
++            if (four) {
++                static const bool marked = [four] {
++                    std::fprintf(stderr, "pedal-qwen4: four workers mode=%d tiles=%d\n",
++                                 four, (four & 2) ? pedal::qwen4::tiles(four) : 0);
++                    return true;
++                }();
++                (void)marked;
++            }
++            const int count = (four & 2) ? pedal::qwen4::tiles(four) + 1 : lanes;
++            dep_nb_ = nb;
++            for (int e = 0; e < nb; ++e) {
++                dep_[e].gu_left.store(count, std::memory_order_relaxed);
++                dep_[e].quant.store(0, std::memory_order_relaxed);
++            }
++            const auto a = std::chrono::steady_clock::now();
++            run_phase(10, lanes, true);
++            ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
++            if (diag_pool_on()) ++dg_batches_;
++            continue;
++        }
+         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
+             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
+             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
+@@ -1909,13 +1961,26 @@
+         }
+         mrows_ = (int64_t) nb * f.n_ff;
+         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
++        const int mask = static_slices_ ? pedal::qwen4::schedule(f, n_) : 0;
++        if (mask) {
++            static const bool announced = [mask] {
++                std::fprintf(stderr, "pedal-qwen4: IQ4_XS/Q4_K static schedule=%d\n", mask);
++                return true;
++            }();
++            (void) announced;
++        }
++        if (mask & 2)
++            for (int e = 0; e < nb; ++e)
++                dep_[e].gu_left.store(n_, std::memory_order_relaxed);
+         const auto a = std::chrono::steady_clock::now();
+         run_phase(5, mtasks_, static_slices_);
+         const auto b = std::chrono::steady_clock::now();
+-        for (int e = 0; e < nb; ++e)
+-            for (int t = 0; t < mjobs_[e].nt; ++t)
+-                if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
+-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
++        if (!(mask & 2)) {
++            for (int e = 0; e < nb; ++e)
++                for (int t = 0; t < mjobs_[e].nt; ++t)
++                    if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
++                    else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
++        }
+         const auto c = std::chrono::steady_clock::now();
+         mrows_ = (int64_t) nb * f.n_embd;
+         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);
+@@ -1974,6 +2039,13 @@
+     const L3Prefetch& q = pfq_;
+     const int W = n_;
+     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
++    // Cancellation applies only to speculative prefetch. wait_parked holds
++    // pf_abort_ until every worker, including peers at pf_arrive_, has left.
++    const int bw_mode = pedal::qwen4::bandwidth(W, host_works_);
++    const bool bandwidth = bw_mode && !numa_n_ &&
++        q.n_embd == 2048 && q.n_expert == 256 && q.k == 8 &&
++        pedal::qwen4::matches(q.fmt) && cpu_avx2_ok() && pq::flavour_avx2();
++    if (bandwidth && stop()) return;
+     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
+     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
+     if (ne > 0) {
+@@ -1985,6 +2057,19 @@
+             const float* rx = pf_x_.data() + (size_t) t0 * (size_t) q.n_embd;
+ #if defined(STRATA_NATIVE_EXPERTS)
+             if (cpu_avx2_ok()) {
++                if (bandwidth) {
++                    // Check for real work every 32 KiB of predictor weights.
++                    constexpr int step = 8;
++                    for (int off = 0; off < ne; off += step) {
++                        if (stop()) return;
++                        const int rows = (std::min)(step, ne - off);
++                        bf16_rows_dot_multi(rw + off * q.n_embd, rows, q.n_embd, rx, nt, tmp.data());
++                        for (int t = 0; t < nt; ++t)
++                            std::memcpy(pf_logits_.data() + (t0 + t) * q.n_expert + e0 + off,
++                                        tmp.data() + t * rows, rows * sizeof(float));
++                    }
++                    continue;
++                }
+                 bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
+             } else {
+                 for (int t = 0; t < nt; ++t) {
+@@ -2060,24 +2145,71 @@
+     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
+     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
+     const NativeFmt& f = q.fmt;
+-    const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
+-    const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
++    // Only this 5900X preset places 11 workers and the host in core order.
++    // Keep the first six slices on CCD0. The five CCD1 workers also warm
++    // disjoint parts of the caller's slice on their shared L3.
++    // Four workers warm five compute slices. Each reads its own slice
++    // then one quarter of the host's, even if the host is on another CCD.
++    const bool five = (pedal::qwen4::four(W, host_works_) & 1) != 0;
++    const int pf = (five || W == 11) && host_works_ && !numa_n_ && pedal::qwen4::pipeline() &&
++                   pedal::qwen4::matches(f) && cpu_avx2_ok() && pq::flavour_avx2()
++                   ? pedal::qwen4::prefetch() : 0;
++    if (pf && five) {
++        static const bool marked = [] {
++            std::fprintf(stderr, "pedal-qwen4: five-slice L3 prefetch active\n");
++            return true;
++        }();
++        (void)marked;
++    }
++    const int mask = pf ? 1 : pedal::qwen4::schedule(f, W);
++    const int lanes = W + int(pf != 0);
++    const int g0 = pedal::qwen4::cut((int) f.n_ff, j, lanes, mask);
++    const int g1 = pedal::qwen4::cut((int) f.n_ff, j + 1, lanes, mask);
++    const int d0 = pedal::qwen4::cut((int) f.n_embd, j, lanes, mask);
++    const int d1 = pedal::qwen4::cut((int) f.n_embd, j + 1, lanes, mask);
+     uint64_t acc = 0;
++    if (bandwidth) {
++        static const bool marked = [bw_mode] {
++            std::fprintf(stderr, "pedal-qwen4: cancellable router active\n");
++            if (bw_mode == 1) std::fprintf(stderr, "pedal-qwen4: cancellable L3 hints active\n");
++            return true;
++        }();
++        (void)marked;
++    }
+     auto touch = [&](const uint8_t* a, size_t n) -> bool {
++        if (bandwidth && bw_mode == 1) {
++            for (size_t i = 0; i < n; i += 64) {
++                if (!(i & 2047) && stop()) return false;
++                _mm_prefetch(reinterpret_cast<const char*>(a + i), _MM_HINT_T1);
++            }
++            return true;
++        }
+         for (size_t i = 0; i < n; i += 64) {
+             acc += *(const volatile uint8_t*) (a + i);
+             if ((i & 4095) == 0 && stop()) return false;
+         }
+         return true;
++    };
++    auto warm = [&](const uint8_t* b, int g, int ge, int d, int de) {
++        if (!touch(b + (size_t) g * f.gu_row, (size_t) (ge - g) * f.gu_row)) return false;
++        if (!touch(b + f.up_off + (size_t) g * f.gu_row, (size_t) (ge - g) * f.gu_row)) return false;
++        // Gate/up-only leaves bandwidth for the next predicted expert.
++        return pf == 2 || touch(b + f.down_off + (size_t) d * f.d_row, (size_t) (de - d) * f.d_row);
+     };
+     for (int p = 0; p < np; ++p) {
+         const uint8_t* b = q.blob(picks[p]);
+         if (b == nullptr) continue;
+-        if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
+-        if (!touch(b + f.up_off + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;
+-        if (!touch(b + f.down_off + (size_t) d0 * f.d_row, (size_t) (d1 - d0) * f.d_row)) break;
+-    }
+-    pf_sink_.fetch_add(acc & 1, std::memory_order_relaxed);
++        if (!warm(b, g0, g1, d0, d1)) break;
++        const int first = five ? 0 : 6;
++        if (pf && j >= first) {
++            auto part = [&](int rows, int lane) {
++                const int host = pedal::qwen4::cut(rows, W, lanes, 1);
++                return host + pedal::qwen4::cut(rows - host, lane - first, W - first, 1);
++            };
++            if (!warm(b, part(512, j), part(512, j+1), part(2048, j), part(2048, j+1))) break;
++        }
++    }
++    if (!bandwidth || bw_mode != 1) pf_sink_.fetch_add(acc & 1, std::memory_order_relaxed);
+ }
+ 
+ void ExpertPool::run(ExpertJob* jobs, int n) {
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -4238,7 +4238,29 @@
+     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
+     for (int i = 1; i < argc && i < 3; ++i) {
+         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
+-            std::printf("strata %s\n", STRATA_VERSION);
++            std::printf("pedal-qwen4 %s\n", STRATA_VERSION);
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--transfer-api"))
++                std::printf("pedal-qwen4-transfer 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--cpu-api"))
++                std::printf("pedal-qwen4-cpu 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--cpu-pf-api"))
++                std::printf("pedal-qwen4-cpu-pf 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--decode-api"))
++                std::printf("pedal-qwen4-decode 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--lanes-api"))
++                std::printf("pedal-qwen4-lanes 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--router-api"))
++                std::printf("pedal-qwen4-router 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--bandwidth-api"))
++                std::printf("pedal-qwen4-bandwidth 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--vector-api"))
++                std::printf("pedal-qwen4-vector 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--four-api"))
++                std::printf("pedal-qwen4-four 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--verify-api"))
++                std::printf("pedal-qwen4-verify 1\n");
++            if (i + 1 < argc && !std::strcmp(argv[i+1], "--arena-api"))
++                std::printf("pedal-qwen4-arena 1\n");
+             return 0;
+         }
+         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
+@@ -7693,6 +7701,21 @@
+         return true;
+     };
+     strata::kernels::PleTable ple_table;
++    const char* pedal_order = std::getenv("PEDAL_Q4_ARENA_FIRST");
++    const bool pedal_arena_first = pedal_order && !std::strcmp(pedal_order, "1");
++    strata::kernels::PleIoOptions pedal_ple_io{};
++    if (pedal_arena_first) {
++        const auto& layout = strata::kernels::cpu::expert_layout();
++        bool ok = o.serve && !multi_gpu && !o.batch && !o.mmap_experts && o.shared_expert_arena.empty() &&
++                  !o.ple_io_explicit && !o.ple_gguf.empty() && native_pack && g.n_embd == 2048 &&
++                  g.n_layers == 40 && g.n_expert == 256 && layout.fmt.size() == 40 && layout.n_layers == 40;
++        for (int l = 0; ok && l < 40; ++l)
++            ok = pedal::transfer::supports(layout.fmt[l], layout.blob_bytes(l));
++        if (!ok) {
++            std::fprintf(stderr, "pedal-qwen4: arena-first needs a serial Qwen4 IQ4_XS arena and automatic PLE residency\n");
++            return 1;
++        }
++    }
+     bool ple_lock_by_policy = false;   // the table was locked in RAM by the residency policy (not by --ple-io ram): #4518 may give the lock back
+     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
+     float* ple_emb_dev = nullptr;
+@@ -7858,6 +7881,13 @@
+                 pio.mode = strata::kernels::PleIo::Mmap;
+                 pio.lock = !halo_ple_unlocked_mmap;
+                 pio.keepalive_ms = 0;
++                // Preserve admission for the complete arena + PLE + headroom.
++                // Map the header now, defer the working-set lock until the
++                // native expert arena owns its pages.
++                if (pedal_arena_first) {
++                    pedal_ple_io = pio;
++                    pio.lock = false;
++                }
+                 std::string ram_err;
+                 if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                     ple_auto_ram = true;
+@@ -7865,7 +7895,7 @@
+                     std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
+                                          "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
+                                          "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+-                                 pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
++                                 pedal_arena_first ? "ram (deferred)" : pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
+                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                  (double) *available / (1ull << 30));
+                 } else {
+@@ -7879,6 +7909,15 @@
+                     }
+                 }
+             }
++        }
++        if (pedal_arena_first) {
++            if (!ple_auto_ram || !pedal_ple_io.lock || ple_table.locked() ||
++                ple_table.mode() != strata::kernels::PleIo::Mmap) {
++                std::fprintf(stderr, "pedal-qwen4: automatic PLE residency not admitted for arena-first\n");
++                return 1;
++            }
++            std::fprintf(stderr, "pedal-qwen4: PLE lock deferred rows=%llu bytes=%llu format=%s\n",
++                         (unsigned long long)ple_table.rows(), (unsigned long long)ple_table.table_bytes(), ple_table.format());
+         }
+         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
+         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
+@@ -11900,6 +11939,32 @@
+         srcp = &arena_src;
+     }
+     }   // the arena / file pass loop (#4846)
++    if (pedal_arena_first) {
++        const auto rows = ple_table.rows();
++        const auto bytes = ple_table.table_bytes();
++        const std::string fmt = ple_table.format();
++        if (srcp != &arena_src || !arena_src.mapped() ||
++            !strata::core::conversation_memory_admit(strata::core::available_host_bytes(), bytes, 8ull << 30)) {
++            std::fprintf(stderr, "pedal-qwen4: no mapped arena or insufficient RAM for the delayed PLE lock\n");
++            return 1;
++        }
++        // The session holds &ple_table, never replace that object. No reader
++        // is running yet. Restore the exact options selected by the policy.
++        const auto started = Clock::now();
++        ple_table.close();
++        std::string why;
++        if (!ple_table.open(o.ple_gguf, why, pedal_ple_io) || !ple_table.locked() ||
++            ple_table.rows() != rows || ple_table.table_bytes() != bytes || fmt != ple_table.format()) {
++            std::fprintf(stderr, "pedal-qwen4: delayed PLE lock or metadata check failed: %s\n", why.c_str());
++            return 1;
++        }
++        if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
++        strata::core::set_locked_own_file_bytes(bytes);
++        ple_lock_by_policy = true;
++        std::fprintf(stderr, "pedal-qwen4: PLE table locked in RAM after arena rows=%llu bytes=%llu format=%s seconds=%.3f\n",
++                     (unsigned long long)rows, (unsigned long long)bytes, fmt.c_str(),
++                     std::chrono::duration<double>(Clock::now() - started).count());
++    }
+     // Elastic resident mode: `vram_command` backs up evicted GPU slots D2H into host RAM on shrink and restores them H2D on grow,
+     // so `--resident-experts` + `--vram-elastic` no longer needs to reserve 2,048 MiB up front for the picture reader.
+     if (!o.vram_elastic) {
+--- a/src/quant/x86/dot_avx2.cpp
++++ b/src/quant/x86/dot_avx2.cpp
+@@ -22,6 +22,8 @@
+ // blocks' integer parts overlap in the out-of-order core.
+ // Compiled with AVX2 + FMA + F16C only (no EVEX / ZMM instruction), MSVC-compatible intrinsics only.
+ #include "tier_common.hpp"
++#include <cstdio>
++#include <cmath>
+ 
+ #include "../generic.hpp"
+ #include "../registry.hpp"
+@@ -393,6 +394,8 @@
+     *s = d2_::tree8(acc);
+ }
+ 
++#include "pedal_xs.inl"
++
+ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
+     const uint8_t* y = (const uint8_t*)a;
+     const uint8_t* w0 = (const uint8_t*)w_base;
+@@ -988,7 +991,7 @@
+     ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
+     ENTRY(Q2_K, Q8_K, q2_K_q8_K),
+     ENTRY(Q3_K, Q8_K, q3_K_q8_K),
+-    ENTRY_OPT(Q4_K, Q8_K, q4_K_q8_K),
++    {avx2::pedal_q4_k, Type::Q4_K, Type::Q8_K, Arith::Avx2, Isa::Avx2, "avx2_q4_K_q8_K"},
+     ENTRY_OPT(Q5_K, Q8_K, q5_K_q8_K),
+     ENTRY_OPT(Q6_K, Q8_K, q6_K_q8_K),
+     ENTRY(IQ1_S, Q8_K, iq1_s_q8_K),
+@@ -998,6 +1001,6 @@
+     ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
+     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
+     ENTRY_OPT(IQ3_S, Q8_K, iq3_s_q8_K),
+-    ENTRY_OPT(IQ4_XS, Q8_K, iq4_xs_q8_K),
++    {avx2::pedal_iq4_xs, Type::IQ4_XS, Type::Q8_K, Arith::Avx2, Isa::Avx2, "avx2_iq4_xs_q8_K"},
+     ENTRY(Q2_0, Q8_0, q2_0_q8_0),
+ };

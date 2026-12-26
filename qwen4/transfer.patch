@@ -1,0 +1,353 @@
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -9504,10 +9504,34 @@
+ #include "moe_wmma_kq_exact_hip.cuh"
+ #endif
+ 
++void pedal_grouped_after(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
++                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
++                           int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
++                           int64_t grid_groups, void* down_ready);
++
+ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
+                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
+                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
+                            int64_t grid_groups) {
++    pedal_grouped_after(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
++                        x_q8_1, scratch, out, stream, grid_groups, nullptr);
++}
++
++void pedal_grouped_after(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
++                           const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
++                           int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
++                           int64_t grid_groups, void* down_ready) {
++    // The staged IQ4_XS call uses 4 grid rows, strictly less than capacity.
++    // Other layouts and fused whole-expert paths must join before any reads.
++    if (down_ready && (g_exp_phase != 0 || grid_groups <= 0 || grid_groups >= cap_groups ||
++                       L.gu_type != 23 || L.d_type != 12 || L.n_embd != 2048 || L.n_ff != 512 ||
++                       L.had_block || L.tail_off || L.gu_nib)) {
++        if (cudaStreamWaitEvent((cudaStream_t)stream, (cudaEvent_t)down_ready, 0) != cudaSuccess) {
++            std::fprintf(stderr, "pedal-qwen4: early down join failed\n");
++            std::exit(1);
++        }
++        down_ready = nullptr;
++    }
+     if (cap_groups <= 0 || cap_entries <= 0) return;
+     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
+     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
+@@ -10039,6 +10063,10 @@
+     check("native_expert_grouped/swiglu");
+     }
+     if (g_exp_phase == 1) return;
++    if (down_ready && cudaStreamWaitEvent(s, (cudaEvent_t)down_ready, 0) != cudaSuccess) {
++        std::fprintf(stderr, "pedal-qwen4: down join failed\n");
++        std::exit(1);
++    }
+     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
+     // iq_sub64_d: the IQ types' 16-call down rows at FF 512 as 8-lane rows (launch_down's NV16_SUB8 kernel), 32 a block
+     const int d_rows = iq_sub64_d(L) ? 32 :
+--- a/src/kernels/cuda/verify_kernels.cu
++++ b/src/kernels/cuda/verify_kernels.cu
+@@ -1729,6 +1729,16 @@
+ }
+ 
+ }  // namespace
++
++#include "pedal_range.cuh"
++#include "pedal_verify.cuh"
++
++void pedal_fetch_range(const unsigned long long* src, const int32_t* count, uint8_t* stage,
++        int stride, int begin, int end, void* stream, const unsigned long long* dst, int blocks, unsigned long long* ready) {
++    pedal_fetch_range_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
++        src, count, (uint4*)stage, stride / 16, begin / 16, end / 16, dst, ready);
++    check("pedal_fetch_range");
++}
+ 
+ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
+                  const unsigned long long* dst2, int blocks) {
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -15,6 +15,8 @@
+ #include "strata/core/defaults_026.hpp"
+ #include "strata/core/device_hits_plan.hpp"
+ #include "strata/core/pcie_fetch_overlap.hpp"
++#include "pedal_transfer.hpp"
++#include "pedal_cuda.hpp"
+ #include "strata/core/doorbell_res.hpp"
+ #include "strata/kernels/gfx_arch.hpp"
+ #include "strata/core/verify.hpp"
+@@ -1974,7 +1976,7 @@
+ #if defined(STRATA_GPU_METAL)
+         pcie_fetch_overlap_ = false;
+ #else
+-        pcie_fetch_overlap_ = strata::core::pcie_fetch_overlap_env_on(std::getenv("STRATA_PCIE_FETCH_OVERLAP"));
++        pcie_fetch_overlap_ = pedal::transfer::split() || strata::core::pcie_fetch_overlap_env_on(std::getenv("STRATA_PCIE_FETCH_OVERLAP"));
+         if (pcie_fetch_overlap_ && pcie_cs_ == nullptr) {
+             const bool made =
+                 make_stream(&pcie_cs_, gp_hi) == cudaSuccess &&
+@@ -5139,6 +5141,7 @@
+ #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
+         bool routed_ok = true;
+ #endif
++        cudaEvent_t pedal_down = nullptr;
+         auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf,
+                            bool vram) {
+             if (lay.native) {
+@@ -5149,6 +5152,10 @@
+                     const auto& op = block.op;
+                     const auto& route = vram ? block.resident_route : block.staged_route;
+                     if (route.direct()) {
++                        if (pedal_down && cudaStreamWaitEvent(cs, pedal_down, 0) != cudaSuccess) {
++                            routed_ok = false;
++                            return;
++                        }
+                         const bool bound = op.all_resident == layer_ar_here && op.rows == n && op.geometry.routes == K;
+                         if (!bound || !cuda_provider::launch_routed(route, L, gp, gs, gn, p_dst, p_tok, cap, cap,
+                                                                  x, hit_scratch_, dst_buf, cs, gy)) {
+@@ -5158,6 +5165,10 @@
+                         return;
+                     }
+ #endif
++                    if (pedal_down) {
++                        pedal_grouped_after(L, gp, gs, gn, p_dst, p_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy, pedal_down);
++                        return;
++                    }
+                     native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy);
+                 };
+ #if defined(STRATA_HAVE_Q4S)
+@@ -5199,6 +5210,9 @@
+             }
+         };
+         bool hits_in_combine = false;
++        bool pedal_merge = false;
++        bool pedal_stage = false;
++        bool pedal_l2_fork = false;
+         if (layer_ar_here) {
+             strata::dispatch::note(ar_on()
+                 ? "experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)"
+@@ -5322,7 +5336,43 @@
+                 grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
+                 stamp(l, 22, grp);
+             };
+-            if (pcie_fetch_ov) {
++            if (pedal::transfer::split() && pcie_fetch_ov && G == 1 && K == 8 && lb_ == 0 && le_ == 40 &&
++                !batch_rec_ && !tree_rec_ && !use_skip && !no_pcie_share_ && !remote_opt_ && !peer_ &&
++                !m_bal_ && lay.native && pedal::transfer::supports(lay.fmt[l], lay.blob_bytes(l))) {
++                const int bytes = (int)lay.blob_bytes(l), cut = (int)lay.fmt[l].down_off;
++                const auto* dst = (const unsigned long long*)(pl + dst2_off_);
++                const int blocks = pedal::transfer::blocks();
++                if (cudaEventRecord(pcie_fork_, cs) != cudaSuccess ||
++                    cudaStreamWaitEvent(pcie_cs_, pcie_fork_, 0) != cudaSuccess) {
++                    err = "pedal-qwen4: split fork failed";
++                    return false;
++                }
++                // As in the mapped overlap path below, flag A already published
++                // all addresses. Mode 2 has no DMA behind flag B. With G == 1
++                // the second device plan is idle; use it as a separate output
++                // list, so neither the resident nor the suffix input is aliased.
++                auto* ready = (unsigned long long*)(pl + plan_i32_ + 16);
++                pedal_fetch_range(p_ptr2, p_counts + 2, staging_, bytes, 0, cut, pcie_cs_, dst, blocks, ready);
++                if (cudaEventRecord(pcie_join_, pcie_cs_) != cudaSuccess) {
++                    err = "pedal-qwen4: prefix fence failed";
++                    return false;
++                }
++                grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
++                if (cudaStreamWaitEvent(cs, pcie_join_, 0) != cudaSuccess) {
++                    err = "pedal-qwen4: prefix join failed";
++                    return false;
++                }
++                // This second event record is consumed just before down. Keep
++                // p_ptr2 intact for the suffix.
++                pedal_fetch_range(p_ptr2, p_counts + 2, staging_, bytes, cut, bytes, pcie_cs_, dst, blocks, nullptr);
++                if (cudaEventRecord(pcie_join_, pcie_cs_) != cudaSuccess) {
++                    err = "pedal-qwen4: suffix fence failed";
++                    return false;
++                }
++                pedal_down = pcie_join_;
++                grouped(ready, p_start2, p_counts + 2, kPcieGroupRows, hit_out, false);
++                if (l == 0) std::fprintf(stderr, "pedal-qwen4: split T=%d bytes=%d cut=%d blocks=%d inline=1\n", (int)T, bytes, cut, blocks);
++            } else if (pcie_fetch_ov) {
+                 stamp(l, 19, grp);
+                 strata::dispatch::notef("experts layer: pcie_fetch_overlap=1 ctas=%ld", (long) pcie_fetch_ctas);
+                 const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
+@@ -5377,6 +5427,7 @@
+                 note_prio_fork(cs);
+                 cudaEventRecord(ev_fork_, cs);
+                 cudaStreamWaitEvent(sh_cs_, ev_fork_, 0);
++                pedal_l2_fork = true;
+                 strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
+                 note_prio_tail(sh_cs_, -1);
+                 cudaEventRecord(ev_join_, sh_cs_);
+@@ -5391,7 +5442,26 @@
+             hits_in_combine = zc_here ||
+                               (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
+                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
+-            if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
++            static const bool pedal_enabled = [] {
++                const char* mode = std::getenv("PEDAL_Q4_MERGE");
++                return mode && !std::strcmp(mode, "1");
++            }();
++            static const bool stage_enabled = [] {
++                const char* opt = std::getenv("PEDAL_Q4_STAGE_ROWS");
++                const char* four = std::getenv("PEDAL_Q4_FOUR");
++                return opt && !std::strcmp(opt, "1") && four && !std::strcmp(four, "3");
++            }();
++            const bool pedal_supported = (pedal_enabled || stage_enabled) && combine_hits_ok && !zc_here && !use_skip && !device_plan_ &&
++                !batch_rec_ && !tree_rec_ && !peer_ && !m_bal_ && !moe_ac_done_[grp] && m_flag_ && m_ymiss_ &&
++                G == 1 && K == 8 && N == 2048 && n <= 5 && lb_ == 0 && le_ == 40 && lay.native &&
++                pedal::transfer::supports(lay.fmt[l], lay.blob_bytes(l)) &&
++                native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
++            pedal_merge = pedal_enabled && pedal_supported;
++            pedal_stage = stage_enabled && !pedal_merge && pedal_supported && parts_out &&
++                          (((uintptr_t)parts_out & 15u) == 0);
++            if (pedal_merge || pedal_stage) {
++                hits_in_combine = true;   // defer the CPU wait until the PCIe rows are ready
++            } else if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
+                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
+                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
+                                          skip_ + grp, ring, cs);
+@@ -5425,6 +5495,28 @@
+             if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
+             if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
+         }
++        auto stage_rows = [&]() -> bool {
++            if (!pedal_stage_rows(m_flag_, ring, m_ymiss_ + (size_t) tb * K * N, hit_out,
++                    p_dst, p_counts + 1, parts_out, n, cs)) {
++                err = "verify: Pedal row staging failed";
++                return false;
++            }
++            hits_in_combine = false;   // the native multi-token combine consumes the staged rows
++            if (l == 0) std::fprintf(stderr, "pedal-qwen4: staged rows T=%d\n", (int)n);
++            return true;
++        };
++        // PCIe has joined and stage_rows waits for CPU publication itself.
++        // Only combine reads shared_, so keep its join just before combine.
++        static const bool overlap = [] {
++            const char* opt = std::getenv("PEDAL_Q4_EARLY_ROWS");
++            const char* vec = std::getenv("PEDAL_Q4_VECTOR");
++            return opt && !std::strcmp(opt, "1") && vec && !std::strcmp(vec, "3");
++        }();
++        const bool early_rows = pedal_stage && pedal_l2_fork && overlap;
++        if (early_rows) {
++            if (!stage_rows()) return false;
++            if (l == 0) std::fprintf(stderr, "pedal-qwen4: overlapped rows T=%d\n", (int)n);
++        }
+         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
+         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
+         if (
+@@ -5448,7 +5540,15 @@
+         }
+ #endif
+         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
+-        if (moe_ac_done_[grp]) {
++        if (pedal_stage && !early_rows && !stage_rows()) return false;
++        if (pedal_merge) {
++            if (!pedal_verify_merge(m_flag_, ring, m_ymiss_ + (size_t) tb * K * N, hit_out,
++                    p_dst, p_counts + 1, w_ + tb * K, shared_ + tb * N, bo_ + tb * N, n, cs)) {
++                err = "verify: Pedal mapped combine launch failed";
++                return false;
++            }
++            if (l == 0) std::fprintf(stderr, "pedal-qwen4: mapped verify T=%d\n", (int)n);
++        } else if (moe_ac_done_[grp]) {
+             // Fused atomic combine already accumulated shared + weighted MoE directly into bo_ + tb * N!
+         } else if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
+             try {
+--- a/src/core/expert_source.cpp
++++ b/src/core/expert_source.cpp
+@@ -118,6 +118,8 @@
+     return !(kill((pid_t) pid, 0) != 0 && errno == ESRCH);
+ #endif
+ }
++
++#include "pedal_transfer.inl"
+ 
+ namespace strata::core {
+ 
+@@ -6233,6 +6235,8 @@
+                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 0;
+         }
+         if (!P.device_hits_only) {
++            if (fetches && P.pcie_mode == 2 && fetch_on && pedal_active)
++                pedal_active->patch(d, fetches, ids, pcie_i0, bb, P.ptr2, P.dst2);
+             P.start2[fetches] = entries;
+             const bool peer_p2p_hit = d.peer != nullptr && d.peer->p2p() && P.hit_out_dev != nullptr && d.peer->direct_mode();
+             if (peer_p2p_hit) {
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++#include "pedal_transfer.hpp"
+ #include "../prefill/terminal.hpp"
+ #include "strata/artifact/pack_file.hpp"
+ #include "strata/core/dispatch_stats.hpp"
+@@ -20472,6 +20473,12 @@
+         // STRATA_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
+         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
+         const bool serial_windows = !pipe && !piped_groups;
++        strata::core::PedalTransfer transfer;
++        if (pedal::transfer::requested() && (!serial_windows || multi_gpu || o.batch > 0 ||
++            !transfer.init(drive.d, arena_src))) {
++            std::fprintf(stderr, "pedal-qwen4: unsupported transfer configuration or insufficient free VRAM\n");
++            return 1;
++        }
+         bool has_pinned_source = false;
+         if (!drive.d.usage.empty() && srcp != nullptr) {
+             for (int64_t l = 0; l < g.n_layers && !has_pinned_source; ++l)
+@@ -32559,6 +32566,7 @@
+             double dt_run = 0, dt_commit = 0, dt_draft = 0;
+             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
+             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
++            transfer.reset();
+             int64_t dec_windows = 0, dec_T = 0;
+             // STRATA_MASK_STATS=1 (plan 3-4): this request's mask windows - MQ exchanges, the average rows asked
+             // for and answered, the average tokens adopted, the MQ round-trip ms per exchange
+@@ -34954,12 +34962,14 @@
+                     for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
+                     return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
+                 };
++                if (!indexed && !srv_round_tree) transfer.begin();
+                 if (indexed) {
+                     run_ok = verify_direct();
+                 } else {
+                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
+                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                 }
++                transfer.end(run_ok && !drive.d.failed);
+                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
+                        err.find("out of memory") != std::string::npos) {
+                     --T;
+@@ -35596,6 +35606,10 @@
+             if (!(batch_direct_slot ? ver.commit_slot_prefixes_wait(err) : ver.wait_commit(err))) {
+                 exit_if_gpu_fatal(err);
+                 std::printf("ERR %s\n", err.c_str());
++                return 1;
++            }
++            if (!transfer.finish()) {
++                std::fprintf(stderr, "pedal-qwen4: reuse byte verification failed\n");
+                 return 1;
+             }
+             if (solo_shared_kv_oom) {
+--- a/src/core/mtp.cpp
++++ b/src/core/mtp.cpp
+@@ -3202,7 +3202,21 @@
+         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
+         prefetch_ple(drafts[n - 1]);
+         const Clock::time_point t_pre_sync = Clock::now();
+-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
++        // The greedy graph publishes each probability before its token. Use
++        // the conditional graph's drain_pending() contract for its tail too.
++        static const bool pedal_defer = [] {
++            const char* opt = std::getenv("PEDAL_Q4_MTP_TAIL");
++            return opt && !std::strcmp(opt, "1");
++        }();
++        if (pedal_defer && !dt && !g_mp.on && !top2_env() && !cp && !chain_rule_ &&
++                max_steps == 2 && n > 0 && drafts[0] >= 0 && drafts[n - 1] >= 0) {
++            static const bool noted = [] {
++                std::fprintf(stderr, "pedal-qwen4: greedy MTP tail enabled\n");
++                return true;
++            }();
++            (void)noted;
++            cs_busy_ = true;
++        } else if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+         }

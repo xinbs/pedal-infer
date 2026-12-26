@@ -114,8 +114,30 @@ data/local/
 api_key*
 clients.json
 
-# Local Spec Kit installation. Keep the project principles and feature docs.
-/.agents/skills/speckit-*/
-/.specify/*
-!/.specify/memory/
-/.specify/memory/.constitution-template.json
+# Local planning, assistant state and private experiment notes.
+/.agents/
+/.codex/
+/.specify/
+/specs/002-qwen4-pedal/
+/.dsh/
+/sessions/
+/profiles/
+/private/
+/screenshots/
+*.local.*
+*.shared-settings.json
+*.tokenizer/
+*.engine.json
+*.results.json
+*.jsonl
+*.zst
+*.gguf
+*.safetensors
+*.pfx
+*.p12
+*.zip
+*.exe
+*.dll
+*.pdb
+*.obj
+Start-Pedal-*.cmd

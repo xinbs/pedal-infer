@@ -8,6 +8,22 @@ from export_pedal import allowed
 
 
 class ExportTest(unittest.TestCase):
+    def test_qwen4_distribution(self):
+        for name in ("AGENTS.md", "tools/bench_qwen4_long.py", "tests/test_pedal_qwen4_long.py", "qwen4/pedal_lanes.hpp",
+                     "docs/QWEN4-2026-12-26.md", "bench/qwen4_decode.cpp", "bench/qwen4_frequency.py",
+                     "bench/qwen4_memory.cpp", "qwen4/engine.patch", "qwen4/CMakeLists.txt", "tests/qwen4_parity.cpp",
+                     "tools/bench_qwen4.py", "tools/pedal_qwen4.py", "src/core/iq3_reuse_test.cpp",
+                     "qwen4/transfer.patch", "qwen4/pedal_cuda.hpp", "qwen4/pedal_range.cuh", "qwen4/pedal_verify.cuh", "qwen4/pedal_cpu.inl",
+                     "qwen4/pedal_transfer.hpp", "qwen4/pedal_transfer.inl", "tests/qwen4_range.cu"):
+            self.assertTrue(allowed(name))
+        for name in ("qwen4/model.gguf", "qwen4/private.json", "build-q4/pedal-qwen4.exe",
+                     ".specify/memory/constitution.md", "specs/002-qwen4-pedal/verification.md",
+                     "sessions/request.jsonl.zst", "configs/local/qwen4.json", "screenshots/monitor.png",
+                     "serve/web/test.shared-settings.json", "serve/web/private/request.json",
+                     "serve/web/run.results.json", "serve/web/model.tokenizer/tokenizer.json",
+                     "serve/web/site.local.js", "serve/web/model.engine.json"):
+            self.assertFalse(allowed(name))
+
     def test_release_inputs(self):
         for name in ("tools/strata_tokenizer.py", "tools/gguf_reader.py", "tools/gguf_writer.py",
                      "include/strata/core/serve_stop_bound.hpp", "tests/core/serve_stop_bound_test.cpp",
