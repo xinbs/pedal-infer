@@ -495,7 +495,8 @@ def stability(groups):
             "all_rounds_over_180": min(rounds) > 180}
 
 
-def measure(config, output, quality=False):
+def measure(config, output, quality=False, *, expected_model="qwen4-35b-a3b-ud-iq4_xs",
+            validate_launch=None):
     import requests
 
     cfg = json.loads(config.read_bytes())
@@ -518,9 +519,10 @@ def measure(config, output, quality=False):
         response = session.get(base + "/v1/models", timeout=15, allow_redirects=False)
         response.raise_for_status()
         model = response.json()["data"][0]["id"]
-        if model.lower() != "qwen4-35b-a3b-ud-iq4_xs":
+        if model.lower() != expected_model:
             raise ValueError(f"unexpected model {model}")
         launch = launch_info(cfg)
+        annotations = validate_launch(session, base, cfg, launch) if validate_launch else {}
         for i in (1, 2):
             for name, prompt, high, limit in TASKS:
                 if i == 2 and name == "warmup":
@@ -538,8 +540,13 @@ def measure(config, output, quality=False):
                            answer_s=r["first_answer_s"], elapsed=r["elapsed_s"],
                            finish=r["finish_reason"], score=score, answer_chars=len(r["answer"]),
                            reason_chars=len(r["reasoning"]), **r["timings"], **launch)
+                if validate_launch:
+                    row.update(annotations)
+                    row["digest"] = response_digest(r)
                 rows.append(row)
                 print(i, name, row["predicted_n"], round(rate([row]), 2), row["finish"], score, flush=True)
+        if validate_launch:
+            validate_launch(session, base, cfg, launch)
         json.dump(rows, stream, indent=2)
         if quality:
             if __package__:

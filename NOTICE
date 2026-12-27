@@ -7,7 +7,9 @@ Based on the MIT release of DevDock-AI/Speedy v0.4.0, revision
 Additional MIT code adapted from Niko1221/Strata, copyright (c) 2026 Niko1221
 and the Strata contributors, with the following authors and revisions.
 
-  Niko1221 and contributors  20026432573c5bef61c1a5fcfaca02d79dc98886  Qwen4 engine base (optional source build)
+  Niko1221 and contributors  20026432573c5bef61c1a5fcfaca02d79dc98886  Qwen4 and DeepSeek 1214 engine bases (optional source builds)
+  DeepSeek engine portions from Project Maya v1.1.17 (MIT)
+  Copyright (c) 2026 Peasant Smith and the Project Maya contributors
   sergqwer  24c6c2f68206eb0d5f56941adda34ee1983cff21  PCIe cache admission
   Niko1221  d312a945bae1fc453f932074dc6cc3f3ccf7b5ef  asynchronous tier exclusion
   Niko1221  14a85eca9127d8afcbf48b6ad14eb14a8a609813  QSA norm and rotary fusion

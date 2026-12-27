@@ -8,6 +8,16 @@ from export_pedal import allowed
 
 
 class ExportTest(unittest.TestCase):
+    def test_deepseek_distribution(self):
+        for name in ("deepseek/CMakeLists.txt", "deepseek/pedal_runtime.hpp", "deepseek/zen3_iq1.inl", "deepseek/zen3_q1.inl",
+                     "deepseek/hot_rows.cuh", "deepseek/hybrid.hpp", "deepseek/hybrid.cu",
+                     "deepseek/zen3_test.cpp", "deepseek/hot_test.cu", "deepseek/pages.cpp", "tools/pedal_deepseek.py", "tools/bench_deepseek.py",
+                     "tests/test_pedal_deepseek.py", "docs/DEEPSEEK1214.md"):
+            self.assertTrue(allowed(name))
+        for name in ("deepseek/local.hpp", "deepseek/logits.f32", "deepseek/model.gguf",
+                     "specs/003-deepseek-1214/tasks.md", "build-ds1214/profiles/deepseek.engine.json"):
+            self.assertFalse(allowed(name))
+
     def test_qwen4_distribution(self):
         for name in ("AGENTS.md", "tools/bench_qwen4_long.py", "tests/test_pedal_qwen4_long.py", "qwen4/pedal_lanes.hpp",
                      "docs/QWEN4-2026-12-26.md", "bench/qwen4_decode.cpp", "bench/qwen4_frequency.py",

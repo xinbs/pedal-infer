@@ -30,6 +30,13 @@ QWEN4_FILES = frozenset({
     "tools/pedal_qwen4.py", "tools/bench_qwen4.py", "tests/qwen4_parity.cpp",
     "tests/test_pedal_qwen4.py", "docs/QWEN4.md",
 })
+DEEPSEEK_FILES = frozenset({
+    "deepseek/zen3_q1.inl",
+    "deepseek/CMakeLists.txt", "deepseek/pedal_runtime.hpp", "deepseek/zen3_iq1.inl",
+    "deepseek/hot_rows.cuh", "deepseek/hybrid.hpp", "deepseek/hybrid.cu",
+    "deepseek/zen3_test.cpp", "deepseek/hot_test.cu", "deepseek/pages.cpp", "tools/pedal_deepseek.py", "tools/bench_deepseek.py",
+    "tests/test_pedal_deepseek.py", "docs/DEEPSEEK1214.md",
+})
 NATIVE = {".cpp", ".cu", ".hpp", ".cuh", ".h", ".inc", ".inl", ".in"}
 
 
@@ -44,7 +51,7 @@ def allowed(name):
     if ".local." in path.name.lower() or path.name.lower().endswith(
             (".shared-settings.json", ".engine.json", ".results.json")):
         return False
-    if name in FILES or name in QWEN4_FILES or name == "AGENTS.md":
+    if name in FILES or name in QWEN4_FILES or name in DEEPSEEK_FILES or name == "AGENTS.md":
         return True
     if name.startswith(("src/", "include/", "bench/micro/", "tests/")):
         return path.suffix in NATIVE or (
@@ -86,6 +93,8 @@ def archive(revision="HEAD"):
                         "third_party/ggml/LICENSE", "licenses/Basalt-MIT.txt"}) - entries.keys()
     if QWEN4_FILES.intersection(entries):
         missing |= QWEN4_FILES - entries.keys()
+    if DEEPSEEK_FILES.intersection(entries):
+        missing |= DEEPSEEK_FILES - entries.keys()
     if missing:
         raise ValueError(f"Missing committed release inputs {sorted(missing)}")
     blobs = BytesIO(git("cat-file", "--batch", data=b"".join(oid + b"\n" for oid in entries.values())))

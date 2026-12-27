@@ -119,6 +119,7 @@ clients.json
 /.codex/
 /.specify/
 /specs/002-qwen4-pedal/
+/specs/003-deepseek-1214/
 /.dsh/
 /sessions/
 /profiles/

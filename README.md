@@ -8,6 +8,8 @@ Pedal 让 CPU 和 NVIDIA 显卡分担混合专家模型的计算。常用专家�
 
 **Qwen4-35B-A3B UD-IQ4_XS** 在 3080 Ti + 5900X 上使用[四工作线程、10 分片稳定版](docs/QWEN4.md)。新增的 AVX2 Gate/Up 解码仅在实验版开启。参见[同机对照与优化复盘](docs/QWEN4-2026-12-26.md)。下文的默认配置和数据仍对应 Qwen3.8。
 
+**DeepSeek V4.1 Flash 1214 GSQ-RCO-IQ1_S** 的[第一测试版](docs/DEEPSEEK1214.md#构建第一测试版)保留六个路由专家，复用预填充显存进行 CPU/GPU 混合解码。在 RTX 3080 Ti 12 GiB、5900X 和 128 GiB 内存上，[六轮加权 17.84 TPS，最低 17.25 TPS](docs/DEEPSEEK1214.md#10-槽六轮复测)。
+
 提交前请阅读[仓库提交规则](AGENTS.md)。个人资料、运行配置、会话、模型和原始测试记录仅限本地。
 
 ## 实测表现
